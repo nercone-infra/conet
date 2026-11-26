@@ -1,0 +1,9 @@
+# SOURCE     DESTINATION   SERVICES
+*            cert          tcp/7443
+
+proxy        mail          tcp/25 tcp/110 tcp/143 tcp/587 tcp/12345
+proxy        pds           tcp/443
+proxy        website       tcp/443
+
+pds          mail          tcp/587
+mail         mail-relay    tcp/587

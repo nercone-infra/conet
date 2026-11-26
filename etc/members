@@ -1,0 +1,7 @@
+# NAME         ADDRESS       ROLE     HUB    PUBLIC_KEY
+proxy          10.64.0.2     node     hub    -
+cert           10.64.0.3     node     hub    -
+mail           10.64.0.4     node     hub    -
+mail-relay     10.64.0.5     node     hub    -
+pds            10.64.0.6     node     hub    -
+website        10.64.0.7     node     hub    -

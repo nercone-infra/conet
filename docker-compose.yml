@@ -1,0 +1,43 @@
+services:
+  hub:
+    container_name: conet-hub
+    image: ghcr.io/nercone-infra/conet-hub:latest
+    restart: unless-stopped
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      net.ipv4.ip_forward: 1
+    dns:
+      - 127.0.0.1
+    dns_opt:
+      - trust-ad
+    ports:
+      # Must match PORT of this hub in etc/hubs
+      - "${CONET_PORT:-51820}:${CONET_PORT:-51820}/udp"
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      - CONET_NAME=${CONET_NAME:-hub}
+    volumes:
+      # The registry is also part of the image; the hub reads the checkout so
+      # that "git pull" applies a change within 30 seconds.
+      - ./etc:/etc/conet:ro
+      - ./hub:/etc/conet.d:ro
+      - ./data/certs:/etc/certs:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/conet-hub", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  default:
+    enable_ipv6: true

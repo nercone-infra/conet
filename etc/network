@@ -1,0 +1,15 @@
+# Conet network settings (POSIX shell syntax, read by every hub and agent)
+
+# IPv4 prefix of the VPN and the DNS zone of its members (<name>.<DOMAIN>)
+PREFIX=10.64.0.0/24
+DOMAIN=conet.internal
+
+# WireGuard interface MTU and keepalive interval (seconds)
+MTU=1380
+KEEPALIVE=25
+
+# TTL of the records served by the hubs (seconds)
+TTL=60
+
+# Upstream resolvers (DNS over TLS) used for everything outside DOMAIN
+RESOLVERS="1.1.1.1@853#cloudflare-dns.com 1.0.0.1@853#cloudflare-dns.com"

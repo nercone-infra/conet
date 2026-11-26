@@ -1,0 +1,18 @@
+# OpenSSL settings of Unbound (OPENSSL_CONF), for DNS over TLS to the
+# upstream resolvers. Unbound itself only sets the cipher suites
+# (tls-ciphers, tls-ciphersuites); the groups and signature algorithms come
+# from here. ecdsa_secp256r1_sha256 is added to the Conet signature algorithm
+# because the resolvers (Cloudflare) use ECDSA P-256 certificates.
+
+openssl_conf = unbound_init
+
+[unbound_init]
+ssl_conf = unbound_ssl
+
+[unbound_ssl]
+system_default = unbound_tls
+
+[unbound_tls]
+MinProtocol = TLSv1.2
+Groups = X25519MLKEM768:SecP384r1MLKEM1024:SecP256r1MLKEM768:MLKEM1024:MLKEM768:secp384r1:secp256r1
+SignatureAlgorithms = ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256

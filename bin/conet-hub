@@ -1,0 +1,315 @@
+#!/bin/sh
+# conet-hub: runs a Conet hub (WireGuard server, firewall and DNS).
+#
+# The hub accepts the nodes and devices whose HUB column names it, connects
+# to every other hub, forwards traffic allowed by etc/policy and serves the
+# DOMAIN zone. Like conet-agent, it can also publish its own services.
+set -u
+set -f
+
+. /usr/local/lib/conet/conet.sh
+
+NAME="${CONET_NAME:-}"
+
+# Peers of this hub: NAME ADDRESS ENDPOINT PORT PUBLIC_KEY ALLOWED_IPS
+hub_peers() {
+    conet_registry | while read -r ROLE MEMBER MEMBER_ADDRESS MEMBER_HUB ENDPOINT PORT KEY; do
+        [ "${MEMBER}" != "${NAME}" ] || continue
+        if [ "${ROLE}" = hub ]; then
+            ALLOWED=$(conet_registry | awk -v hub="${MEMBER}" '$4 == hub { print $3 "/32" }' | paste -s -d , -)
+        elif [ "${MEMBER_HUB}" = "${NAME}" ]; then
+            ALLOWED="${MEMBER_ADDRESS}/32"
+        else
+            continue
+        fi
+        if [ "${KEY}" = "-" ]; then
+            conet_log "${MEMBER} has no public key yet"
+            continue
+        fi
+        if [ -z "$(conet_preshared_key_of "${MEMBER}")" ]; then
+            conet_log "${MEMBER} is not registered: set $(conet_variable "${MEMBER}")"
+            continue
+        fi
+        echo "${MEMBER} ${MEMBER_ADDRESS} ${ENDPOINT} ${PORT} ${KEY} ${ALLOWED}"
+    done
+}
+
+hub_wireguard() {
+    printf '[Interface]\nPrivateKey = %s\nListenPort = %s\n' "${CONET_PRIVATE_KEY}" "${PORT}"
+    hub_peers | while read -r MEMBER _ ENDPOINT PEER_PORT KEY ALLOWED; do
+        printf '\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s\n' "${KEY}" "$(conet_preshared_key_of "${MEMBER}")" "${ALLOWED}"
+        if [ "${ENDPOINT}" != "-" ]; then
+            printf 'PersistentKeepalive = %s\n' "${KEEPALIVE}"
+        fi
+    done
+}
+
+# Prints nftables rules for etc/policy. $1 selects the rules whose
+# destination is this hub ("input") or another member ("forward").
+hub_policy() {
+    sed -e 's/#.*//' "${CONET_ETC}/policy" | awk 'NF >= 2' | while read -r SOURCE DESTINATION SERVICES; do
+        if [ "${DESTINATION}" = "*" ]; then
+            DESTINATIONS=$(conet_registry | awk '{ print $2 }')
+        else
+            DESTINATIONS="${DESTINATION}"
+        fi
+        if [ "${SOURCE}" = "*" ]; then
+            SOURCES=$(conet_registry | awk '{ print $2 }')
+        else
+            SOURCES="${SOURCE}"
+        fi
+        for TARGET in ${DESTINATIONS}; do
+            TARGET_ADDRESS=$(conet_address "${TARGET}")
+            if [ -z "${TARGET_ADDRESS}" ]; then
+                conet_log "policy: unknown destination ${TARGET}"
+                continue
+            fi
+            if [ "$1" = input ] && [ "${TARGET}" != "${NAME}" ]; then
+                continue
+            fi
+            if [ "$1" = forward ] && [ "${TARGET}" = "${NAME}" ]; then
+                continue
+            fi
+            for MEMBER in ${SOURCES}; do
+                [ "${MEMBER}" != "${TARGET}" ] || continue
+                SOURCE_ADDRESS=$(conet_address "${MEMBER}")
+                if [ -z "${SOURCE_ADDRESS}" ]; then
+                    conet_log "policy: unknown source ${MEMBER}"
+                    continue
+                fi
+                MATCH="ip saddr ${SOURCE_ADDRESS} ip daddr ${TARGET_ADDRESS}"
+                if [ -z "${SERVICES}" ]; then
+                    printf '        %s accept\n' "${MATCH}"
+                    continue
+                fi
+                for SERVICE in ${SERVICES}; do
+                    case "${SERVICE}" in
+                        tcp/[0-9]*|udp/[0-9]*)
+                            if conet_port "${SERVICE#*/}"; then
+                                printf '        %s %s dport %s accept\n' "${MATCH}" "${SERVICE%%/*}" "${SERVICE#*/}"
+                            else
+                                conet_log "policy: invalid service ${SERVICE}"
+                            fi
+                            ;;
+                        icmp)
+                            printf '        %s icmp type echo-request accept\n' "${MATCH}"
+                            ;;
+                        *)
+                            conet_log "policy: invalid service ${SERVICE}"
+                            ;;
+                    esac
+                done
+            done
+        done
+    done
+}
+
+hub_firewall() {
+    cat <<EOF
+table inet conet
+delete table inet conet
+table inet conet {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iif "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+        iifname != "${CONET_INTERFACE}" udp dport ${PORT} accept
+        iifname != "${CONET_INTERFACE}" meta l4proto ipv6-icmp accept
+        iifname != "${CONET_INTERFACE}" icmp type { echo-request, destination-unreachable, time-exceeded } accept
+        iifname "${CONET_INTERFACE}" ip daddr ${ADDRESS} meta l4proto { tcp, udp } th dport 53 accept
+        iifname "${CONET_INTERFACE}" jump allowed
+        iifname "${CONET_INTERFACE}" reject with icmpx type admin-prohibited
+    }
+
+    chain allowed {
+$(hub_policy input)
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        iifname != "${CONET_INTERFACE}" drop
+        oifname != "${CONET_INTERFACE}" drop
+        ct state established,related accept
+        ct state invalid drop
+$(hub_policy forward)
+        reject with icmpx type admin-prohibited
+    }
+}
+EOF
+}
+
+hub_unbound() {
+    conet_unbound
+    cat <<EOF
+
+server:
+    interface: 127.0.0.1
+    interface: ${ADDRESS}
+    access-control: 127.0.0.0/8 allow
+    access-control: ${PREFIX} allow
+
+    local-zone: "${DOMAIN}." static
+    local-zone: "$(conet_reverse)." static
+    include: "${CONET_RUN}/members.conf"
+EOF
+}
+
+hub_records() {
+    conet_registry | while read -r _ MEMBER MEMBER_ADDRESS _; do
+        printf '    local-data: "%s.%s. %s IN A %s"\n' "${MEMBER}" "${DOMAIN}" "${TTL}" "${MEMBER_ADDRESS}"
+        printf '    local-data-ptr: "%s %s %s.%s."\n' "${MEMBER_ADDRESS}" "${TTL}" "${MEMBER}" "${DOMAIN}"
+    done
+}
+
+hub_apply() {
+    conet_load || return 1
+    if [ "$(conet_role "${NAME}")" != hub ]; then
+        conet_log "${NAME} is not a hub in ${CONET_ETC}/hubs"
+        return 1
+    fi
+    read -r _ _ ADDRESS _ _ PORT KEY <<EOF
+$(conet_entry "${NAME}")
+EOF
+    if [ "${KEY}" != "$(conet_public_key)" ]; then
+        conet_log "CONET_PRIVATE_KEY does not match the public key of ${NAME} in ${CONET_ETC}/hubs"
+        return 1
+    fi
+    conet_interface "${ADDRESS}" || return 1
+    (umask 077 && hub_wireguard > "${CONET_RUN}/wireguard.conf")
+    wg syncconf "${CONET_INTERFACE}" "${CONET_RUN}/wireguard.conf" || return 1
+    hub_firewall > "${CONET_RUN}/firewall.nft"
+    nft -f "${CONET_RUN}/firewall.nft" || return 1
+    hub_unbound > "${CONET_RUN}/unbound.conf"
+    { echo "server:"; hub_records; } > "${CONET_RUN}/members.conf"
+    if [ "${ADDRESS}" != "${SERVING}" ]; then
+        conet_unbound_stop
+        conet_unbound_start
+        SERVING="${ADDRESS}"
+    else
+        conet_unbound_reload
+    fi
+    ENDPOINTS=
+    conet_log "hub ${NAME} (${ADDRESS}) listening on ${PORT}/udp"
+}
+
+# Points the peers of the other hubs at their endpoints. Names are resolved
+# again on every pass, so a hub whose address changes is found again.
+hub_connect() {
+    NEXT=
+    # A redirected loop runs in this shell, so ENDPOINTS keeps its value.
+    while read -r PEER_NAME _ ENDPOINT PEER_PORT KEY _; do
+        [ -n "${PEER_NAME}" ] && [ "${ENDPOINT}" != "-" ] || continue
+        case "${ENDPOINT}" in
+            *:*)       RESOLVED="[${ENDPOINT}]" ;;
+            *[!0-9.]*)
+                RESOLVED=$(getent ahostsv4 "${ENDPOINT}" 2> /dev/null | awk '{ print $1; exit }')
+                if [ -z "${RESOLVED}" ]; then
+                    RESOLVED=$(getent ahostsv6 "${ENDPOINT}" 2> /dev/null | awk '{ print "[" $1 "]"; exit }')
+                fi
+                ;;
+            *)         RESOLVED="${ENDPOINT}" ;;
+        esac
+        if [ -z "${RESOLVED}" ]; then
+            conet_log "failed to resolve ${ENDPOINT} (${PEER_NAME})"
+            continue
+        fi
+        NEXT="${NEXT} ${PEER_NAME}=${RESOLVED}"
+        case " ${ENDPOINTS} " in
+            *" ${PEER_NAME}=${RESOLVED} "*) continue ;;
+        esac
+        wg set "${CONET_INTERFACE}" peer "${KEY}" endpoint "${RESOLVED}:${PEER_PORT}" && conet_log "hub ${PEER_NAME} at ${RESOLVED}:${PEER_PORT}"
+    done <<EOF
+$(hub_peers 2> /dev/null)
+EOF
+    ENDPOINTS="${NEXT# }"
+}
+
+hub_health() {
+    ip link show "${CONET_INTERFACE}" up > /dev/null 2>&1 \
+        && [ -e "${CONET_RUN}/ready" ] \
+        && conet_unbound_health \
+        && conet_haproxy_health
+}
+
+# Generates the keys of a member or hub listed in the registry.
+hub_keygen() {
+    TARGET="${1:-}"
+    conet_load > /dev/null || return 1
+    ROLE=$(conet_role "${TARGET}")
+    if [ -z "${ROLE}" ]; then
+        echo "Usage: conet-hub keygen <name>  (the name must be listed in etc/hubs or etc/members)" >&2
+        return 1
+    fi
+    PRIVATE_KEY=$(wg genkey)
+    PUBLIC_KEY=$(printf '%s\n' "${PRIVATE_KEY}" | wg pubkey)
+    if [ "${ROLE}" = hub ]; then
+        printf '# etc/hubs: PUBLIC_KEY of %s\n%s\n' "${TARGET}" "${PUBLIC_KEY}"
+        printf '\n# .env of the hub %s\nCONET_PRIVATE_KEY=%s\n' "${TARGET}" "${PRIVATE_KEY}"
+        for OTHER in $(conet_registry | awk -v name="${TARGET}" '$1 == "hub" && $2 != name { print $2 }'); do
+            PRESHARED_KEY=$(wg genpsk)
+            printf '\n# Key shared by the hubs %s and %s (keep the existing pair if it is already set)\n' "${TARGET}" "${OTHER}"
+            printf '# .env of %s\n%s=%s\n' "${TARGET}" "$(conet_variable "${OTHER}")" "${PRESHARED_KEY}"
+            printf '# .env of %s\n%s=%s\n' "${OTHER}" "$(conet_variable "${TARGET}")" "${PRESHARED_KEY}"
+        done
+        return 0
+    fi
+    PRESHARED_KEY=$(wg genpsk)
+    MEMBER_HUB=$(conet_hub "${TARGET}")
+    printf '# etc/members: PUBLIC_KEY of %s\n%s\n' "${TARGET}" "${PUBLIC_KEY}"
+    printf '\n# .env of the hub %s\n%s=%s\n' "${MEMBER_HUB}" "$(conet_variable "${TARGET}")" "${PRESHARED_KEY}"
+    if [ "${ROLE}" = node ]; then
+        printf '\n# .env of %s\nCONET_PRIVATE_KEY=%s\nCONET_PRESHARED_KEY=%s\n' "${TARGET}" "${PRIVATE_KEY}" "${PRESHARED_KEY}"
+        return 0
+    fi
+    read -r _ _ HUB_ADDRESS _ HUB_ENDPOINT HUB_PORT HUB_KEY <<EOF
+$(conet_entry "${MEMBER_HUB}")
+EOF
+    case "${HUB_ENDPOINT}" in
+        *:*) HUB_ENDPOINT="[${HUB_ENDPOINT}]" ;;
+    esac
+    printf '\n# WireGuard configuration of the device %s (wg-quick format)\n' "${TARGET}"
+    printf '[Interface]\nPrivateKey = %s\nAddress = %s/32\nDNS = %s, %s\nMTU = %s\n' \
+        "${PRIVATE_KEY}" "$(conet_address "${TARGET}")" "${HUB_ADDRESS}" "${DOMAIN}" "${MTU}"
+    printf '\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nEndpoint = %s:%s\nAllowedIPs = %s\nPersistentKeepalive = %s\n' \
+        "${HUB_KEY}" "${PRESHARED_KEY}" "${HUB_ENDPOINT}" "${HUB_PORT}" "${PREFIX}" "${KEEPALIVE}"
+}
+
+hub_main() {
+    : "${CONET_NAME:?CONET_NAME is required}"
+    : "${CONET_PRIVATE_KEY:?CONET_PRIVATE_KEY is required}"
+    trap conet_stop TERM INT
+    mkdir -p "${CONET_RUN}"
+    rm -f "${CONET_RUN}/ready"
+    conet_log "${NAME} public key: $(conet_public_key)"
+    APPLIED=
+    SERVING=
+    ENDPOINTS=
+    while true; do
+        DIGEST=$(conet_digest)
+        if [ "${DIGEST}" != "${APPLIED}" ]; then
+            if hub_apply; then
+                APPLIED="${DIGEST}"
+            else
+                conet_log "failed to apply the registry"
+            fi
+        fi
+        conet_unbound_watch
+        if [ -n "${APPLIED}" ]; then
+            hub_connect
+            if conet_haproxy_apply; then
+                touch "${CONET_RUN}/ready"
+            else
+                rm -f "${CONET_RUN}/ready"
+            fi
+        fi
+        sleep "${CONET_INTERVAL}" & wait $!
+    done
+}
+
+case "${1:-main}" in
+    main)   hub_main ;;
+    health) hub_health ;;
+    keygen) hub_keygen "${2:-}" ;;
+    *)      echo "Usage: $0 [main|health|keygen <name>]" >&2; exit 2 ;;
+esac

@@ -1,0 +1,205 @@
+#!/bin/sh
+# conet-agent: joins this network namespace to Conet as a node.
+#
+# Every container started with network_mode: service:<this container> shares
+# the WireGuard interface, the resolver on 127.0.0.1 and the TLS services.
+set -u
+set -f
+
+. /usr/local/lib/conet/conet.sh
+
+NAME="${CONET_NAME:-}"
+HANDSHAKE="${CONET_HANDSHAKE:-180}"
+# Ports published on the other interfaces (for example the proxy's public
+# ports), as tcp/<port> or udp/<port>. Everything else is dropped there.
+PUBLIC="${CONET_PUBLIC:-}"
+
+agent_peer() {
+    printf '[Interface]\nPrivateKey = %s\n' "${CONET_PRIVATE_KEY}"
+    printf '\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s\nPersistentKeepalive = %s\n' \
+        "${HUB_PUBLIC_KEY}" "${CONET_PRESHARED_KEY}" "${PREFIX}" "${KEEPALIVE}"
+}
+
+# Rules for the published ports in CONET_PUBLIC.
+agent_public() {
+    for SERVICE in ${PUBLIC}; do
+        case "${SERVICE}" in
+            tcp/[0-9]*|udp/[0-9]*)
+                if conet_port "${SERVICE#*/}"; then
+                    printf '        iifname != "%s" %s dport %s accept\n' "${CONET_INTERFACE}" "${SERVICE%%/*}" "${SERVICE#*/}"
+                    continue
+                fi
+                ;;
+        esac
+        conet_log "CONET_PUBLIC: invalid service ${SERVICE}"
+    done
+}
+
+agent_firewall() {
+    PORTS=$(conet_ports)
+    LISTEN_PORT=$(wg show "${CONET_INTERFACE}" listen-port)
+    nft -f - <<EOF
+table inet conet
+delete table inet conet
+table inet conet {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iif "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+        iifname != "${CONET_INTERFACE}" udp dport ${LISTEN_PORT} accept
+        iifname != "${CONET_INTERFACE}" meta l4proto ipv6-icmp accept
+$(agent_public)
+$(if [ -n "${PORTS}" ]; then printf '        iifname "%s" ip daddr %s tcp dport { %s } accept\n' "${CONET_INTERFACE}" "${ADDRESS}" "${PORTS}"; fi)
+        iifname "${CONET_INTERFACE}" reject with icmpx type admin-prohibited
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        iifname "${CONET_INTERFACE}" drop
+        oifname "${CONET_INTERFACE}" drop
+    }
+}
+EOF
+}
+
+agent_unbound() {
+    conet_unbound
+    cat <<EOF
+
+server:
+    interface: 127.0.0.1
+    access-control: 127.0.0.0/8 allow
+EOF
+    for ZONE in "${DOMAIN}" "$(conet_reverse)"; do
+        cat <<EOF
+
+server:
+    local-zone: "${ZONE}." transparent
+    domain-insecure: "${ZONE}."
+
+forward-zone:
+    name: "${ZONE}."
+    forward-addr: ${HUB_ADDRESS}
+EOF
+    done
+}
+
+# Prints the endpoint of the hub in the form accepted by "wg set".
+agent_endpoint() {
+    case "${HUB_ENDPOINT}" in
+        *:*)
+            echo "[${HUB_ENDPOINT}]"
+            return 0
+            ;;
+        *[!0-9.]*)
+            ;;
+        *)
+            echo "${HUB_ENDPOINT}"
+            return 0
+            ;;
+    esac
+    RESOLVED=$(getent ahostsv4 "${HUB_ENDPOINT}" 2> /dev/null | awk '{ print $1; exit }')
+    if [ -n "${RESOLVED}" ]; then
+        echo "${RESOLVED}"
+        return 0
+    fi
+    RESOLVED=$(getent ahostsv6 "${HUB_ENDPOINT}" 2> /dev/null | awk '{ print $1; exit }')
+    if [ -n "${RESOLVED}" ]; then
+        echo "[${RESOLVED}]"
+        return 0
+    fi
+    return 1
+}
+
+agent_connect() {
+    NEXT=$(agent_endpoint) || { conet_log "failed to resolve ${HUB_ENDPOINT}"; return 1; }
+    if [ "${NEXT}" != "${CURRENT}" ]; then
+        wg set "${CONET_INTERFACE}" peer "${HUB_PUBLIC_KEY}" endpoint "${NEXT}:${HUB_PORT}" || return 1
+        conet_log "hub ${HUB} at ${NEXT}:${HUB_PORT}"
+        CURRENT="${NEXT}"
+    fi
+}
+
+agent_apply() {
+    conet_load || return 1
+    ROLE=$(conet_role "${NAME}")
+    if [ "${ROLE}" != node ]; then
+        conet_log "${NAME} is not a node in ${CONET_ETC}/members (role: ${ROLE:-none})"
+        return 1
+    fi
+    ADDRESS=$(conet_address "${NAME}")
+    HUB=$(conet_hub "${NAME}")
+    read -r _ _ HUB_ADDRESS _ HUB_ENDPOINT HUB_PORT HUB_PUBLIC_KEY <<EOF
+$(conet_entry "${HUB}")
+EOF
+    if [ "${HUB_PUBLIC_KEY}" = "-" ]; then
+        conet_log "the public key of ${HUB} is not set in ${CONET_ETC}/hubs"
+        return 1
+    fi
+    if [ "$(conet_public_key_of "${NAME}")" != "$(conet_public_key)" ]; then
+        conet_log "CONET_PRIVATE_KEY does not match the public key of ${NAME} in ${CONET_ETC}/members"
+        return 1
+    fi
+    conet_interface "${ADDRESS}" || return 1
+    (umask 077 && agent_peer > "${CONET_RUN}/wireguard.conf")
+    wg syncconf "${CONET_INTERFACE}" "${CONET_RUN}/wireguard.conf" || return 1
+    agent_firewall || return 1
+    agent_unbound > "${CONET_RUN}/unbound.conf"
+    conet_log "node ${NAME} (${ADDRESS}) joining ${PREFIX} via ${HUB} (${HUB_ADDRESS})"
+}
+
+agent_handshake() {
+    LATEST=$(wg show "${CONET_INTERFACE}" latest-handshakes 2> /dev/null | awk '{ print $2; exit }')
+    [ -n "${LATEST}" ] && [ "${LATEST}" -gt 0 ] && [ $(($(date +%s) - LATEST)) -lt "${HANDSHAKE}" ]
+}
+
+agent_health() {
+    ip link show "${CONET_INTERFACE}" up > /dev/null 2>&1 \
+        && [ -e "${CONET_RUN}/ready" ] \
+        && agent_handshake \
+        && conet_unbound_health \
+        && conet_haproxy_health
+}
+
+agent_main() {
+    : "${CONET_NAME:?CONET_NAME is required}"
+    : "${CONET_PRIVATE_KEY:?CONET_PRIVATE_KEY is required}"
+    : "${CONET_PRESHARED_KEY:?CONET_PRESHARED_KEY is required}"
+    trap conet_stop TERM INT
+    mkdir -p "${CONET_RUN}"
+    rm -f "${CONET_RUN}/ready"
+    conet_log "${NAME} public key: $(conet_public_key)"
+
+    # The registry is part of the image, so it only changes on restart. The
+    # agent never exits on its own: containers that share its network
+    # namespace would stay in the old, empty namespace if it were restarted.
+    APPLIED=
+    CURRENT=
+    while true; do
+        if [ -z "${APPLIED}" ]; then
+            if agent_apply; then
+                APPLIED=yes
+                conet_unbound_start
+            else
+                conet_log "failed to join Conet, retrying"
+            fi
+        fi
+        if [ -n "${APPLIED}" ]; then
+            conet_unbound_watch
+            agent_connect
+            if conet_haproxy_apply; then
+                touch "${CONET_RUN}/ready"
+            else
+                rm -f "${CONET_RUN}/ready"
+            fi
+        fi
+        sleep "${CONET_INTERVAL}" & wait $!
+    done
+}
+
+case "${1:-main}" in
+    main)   agent_main ;;
+    health) agent_health ;;
+    *)      echo "Usage: $0 [main|health]" >&2; exit 2 ;;
+esac
