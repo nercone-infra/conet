@@ -1,7 +1,7 @@
 # NAME         ADDRESS       ROLE     HUB    PUBLIC_KEY
-proxy          10.64.0.2     node     hub    -
-cert           10.64.0.3     node     hub    -
-mail           10.64.0.4     node     hub    -
-mail-relay     10.64.0.5     node     hub    -
-pds            10.64.0.6     node     hub    -
-website        10.64.0.7     node     hub    -
+proxy          10.64.0.2     node     hub    8HvAAN8pGtxzDg75tmsXJtFseSZO7V7OabaJSj/QqFY=
+cert           10.64.0.3     node     hub    yR9QAFBWMdq2tua6d3oYWg0IRo1p+aARfw82vAYuR3M=
+mail           10.64.0.4     node     hub    XOf2Dnp8N3XNsw1JIoTG/8dkdw7Tio4myz4LDl5c2n0=
+mail-relay     10.64.0.5     node     hub    8cICfiuSBRBxn5MLXx3eyZWPhn7ATCN8swwSF/BU4Q0=
+pds            10.64.0.6     node     hub    lrAMGTnOHzMVOA/qa2l1kgf0odPdDdVjVRrBnAsEbEs=
+website        10.64.0.7     node     hub    0/++6Vkzdh086wHSKLXAcsfBzs+V1VFpYr63JBC7dh4=
